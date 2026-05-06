@@ -1,0 +1,188 @@
+pipeline {
+    agent any
+    
+    environment {
+        AWS_REGION = 'us-east-1'
+        TF_VAR_aws_region = 'us-east-1'
+        TF_VAR_project_name = 'vpc-project'
+        TF_VAR_key_name = 'my-key-pair'
+        S3_BUCKET = 'terraform-state-bucket-name'
+        DYNAMODB_TABLE = 'terraform-state-lock'
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+        
+        stage('Validate Terraform') {
+            steps {
+                dir('terraform/task-1') {
+                    sh 'terraform version'
+                    sh 'terraform fmt -check'
+                    sh 'terraform init -input=false -backend-config="bucket=${S3_BUCKET}" -backend-config="key=vpc/terraform.tfstate" -backend-config="region=${AWS_REGION}" -backend-config="encrypt=true" -backend-config="dynamodb_table=${DYNAMODB_TABLE}"'
+                    sh 'terraform validate'
+                }
+            }
+        }
+        
+        stage('Plan Terraform') {
+            steps {
+                dir('terraform/task-1') {
+                    sh 'terraform plan -out=tfplan -input=false'
+                    archiveArtifacts artifacts: 'tfplan', fingerprint: true
+                }
+            }
+        }
+        
+        stage('Security Scan') {
+            parallel {
+                stage('Checkov Security Scan') {
+                    steps {
+                        dir('terraform/task-1') {
+                            sh 'checkov -d . --framework terraform --output junitxml --output-file-path checkov-report.xml || true'
+                            publishTestResults testResultsPattern: 'checkov-report.xml'
+                        }
+                    }
+                }
+                
+                stage('TFLint') {
+                    steps {
+                        dir('terraform/task-1') {
+                            sh 'tflint --init'
+                            sh 'tflint --format=compact'
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Manual Approval') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'master'
+                }
+            }
+            steps {
+                input message: 'Do you want to apply the Terraform changes?', ok: 'Apply'
+            }
+        }
+        
+        stage('Apply Terraform') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'master'
+                }
+            }
+            steps {
+                dir('terraform/task-1') {
+                    sh 'terraform apply -auto-approve -input=false tfplan'
+                }
+            }
+        }
+        
+        stage('Post-Deployment Tests') {
+            steps {
+                dir('terraform/task-1') {
+                    sh 'chmod +x ../scripts/test-infra.sh'
+                    sh '../scripts/test-infra.sh'
+                }
+            }
+        }
+        
+        stage('Destroy (Optional)') {
+            when {
+                expression { 
+                    return params.DESTROY_INFRA == 'true' 
+                }
+            }
+            steps {
+                input message: 'Are you sure you want to destroy all infrastructure?', ok: 'Destroy'
+                dir('terraform/task-1') {
+                    sh 'terraform destroy -auto-approve -input=false'
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            dir('terraform/task-1') {
+                sh 'terraform output -json > terraform-outputs.json'
+                archiveArtifacts artifacts: 'terraform-outputs.json', fingerprint: true
+            }
+        }
+        
+        success {
+            script {
+                if (env.BRANCH_NAME == 'main' || env.BRANCH_NAME == 'master') {
+                    emailext (
+                        subject: "✅ Terraform Deployment Successful - ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                        body: """<html>
+                        <body>
+                        <h2>🎉 Terraform Deployment Successful!</h2>
+                        <p><strong>Job:</strong> ${env.JOB_NAME}</p>
+                        <p><strong>Build:</strong> #${env.BUILD_NUMBER}</p>
+                        <p><strong>Branch:</strong> ${env.BRANCH_NAME}</p>
+                        <p><strong>Commit:</strong> ${env.GIT_COMMIT}</p>
+                        
+                        <h3>📊 Infrastructure Details:</h3>
+                        <p>Check the archived <strong>terraform-outputs.json</strong> for resource details.</p>
+                        
+                        <h3>🔗 Useful Links:</h3>
+                        <ul>
+                        <li><a href="${env.BUILD_URL}">Build URL</a></li>
+                        <li><a href="${env.BUILD_URL}console">Console Output</a></li>
+                        </ul>
+                        </body>
+                        </html>""",
+                        to: "${env.CHANGE_AUTHOR_EMAIL}",
+                        recipientProviders: [[$class: 'DevelopersRecipientProvider']]
+                    )
+                }
+            }
+        }
+        
+        failure {
+            emailext (
+                subject: "❌ Terraform Deployment Failed - ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+                body: """<html>
+                <body>
+                <h2>💥 Terraform Deployment Failed!</h2>
+                <p><strong>Job:</strong> ${env.JOB_NAME}</p>
+                <p><strong>Build:</strong> #${env.BUILD_NUMBER}</p>
+                <p><strong>Branch:</strong> ${env.BRANCH_NAME}</p>
+                
+                <h3>🔍 Debug Information:</h3>
+                <p>Check the <a href="${env.BUILD_URL}console">console output</a> for detailed error information.</p>
+                
+                <h3>📋 Next Steps:</h3>
+                <ul>
+                <li>Review the error logs</li>
+                <li>Check Terraform configuration</li>
+                <li>Verify AWS credentials and permissions</li>
+                </ul>
+                </body>
+                </html>""",
+                to: "${env.CHANGE_AUTHOR_EMAIL}",
+                recipientProviders: [[$class: 'DevelopersRecipientProvider']]
+            )
+        }
+        
+        cleanup {
+            cleanWs()
+        }
+    }
+}
+
+parameters {
+    booleanParam(
+        name: 'DESTROY_INFRA',
+        defaultValue: false,
+        description: 'Set to true to destroy infrastructure after deployment'
+    )
+}
